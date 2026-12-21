@@ -49,7 +49,7 @@ RCODE_NAMES = {
 }
 
 DEFAULT_SETTINGS = {
-    "max_domains": 150,
+    "max_domains": 300,
     "min_hits": 3,
     "min_refresh": 30,
     "max_refresh": 1800,
@@ -62,7 +62,7 @@ DEFAULT_SETTINGS = {
     "allowed_cids": "",
 }
 
-DOMAIN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+DOMAIN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$")
 TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})?$")
 
 IGNORE_SUFFIXES = (
@@ -715,7 +715,6 @@ def ingest_record_locked(rec, now_i, cids_filter):
     ts = parse_ts(rec.get("T"))
     qh_raw = str(rec.get("QH", "")).strip().lower().rstrip(".")
 
-    # Метрики реальных клиентов (независимо от встроенного фильтра мусора)
     if now_i - 48 * 3600 <= ts <= now_i + 300:
         hb = _get_hour_bucket_locked(ts)
         hb["tot"] += 1
@@ -877,12 +876,14 @@ def reread_log_async():
         if stats["rereading"]:
             return False
         stats["rereading"] = True
+
     def job():
         try:
             read_new_querylog(tail_override=REREAD_TAIL_BYTES, reset_metrics=True, blocking=True)
         finally:
             with lock:
                 stats["rereading"] = False
+
     threading.Thread(target=job, daemon=True).start()
     return True
 
@@ -1442,9 +1443,9 @@ HTML = r"""<!DOCTYPE html>
   </div>
 
   <div class="grid">
-    <div class="card"><div class="lbl tiphint" data-tip="Состояние фонового планировщика прогрева и текущий темп отправки UDP-запросов на локальный AdGuard Home (127.0.0.1:53).">Статус прогрева</div><div class="val" id="st">—</div><div class="mini" id="stSub">—</div></div>
+    <div class="card"><div class="lbl tiphint" data-tip="Состояние фонового планировщика прогрева и текущий темп отправки запросов на локальный AdGuard Home (127.0.0.1:53).">Статус прогрева</div><div class="val" id="st">—</div><div class="mini" id="stSub">—</div></div>
     <div class="card"><div class="lbl tiphint" data-tip="Чтение /opt/AdGuardHome/data/querylog.json. Возраст показывает, когда AGH последний раз сбрасывал буфер на диск (обычно раз в несколько минут или по заполнению size_memory).">Query Log AGH</div><div class="val" id="sn">—</div><div class="mini" id="snSub">—</div></div>
-    <div class="card"><div class="lbl tiphint" data-tip="Количество доменов, у которых все включённые типы записей ответили без ошибок. Показывает также спящие (эко-режим), поставленные на паузу и ошибки.">Прогрето / Всего</div><div class="val" id="ok">—</div><div class="mini" id="okSub">—</div></div>
+    <div class="card"><div class="lbl tiphint" data-tip="Количество доменов, у которых все включённые типы записей ответили без ошибок (NXDOMAIN и NODATA считаются валидными ответами).">Прогрето / Всего</div><div class="val" id="ok">—</div><div class="mini" id="okSub">—</div></div>
     <div class="card"><div class="lbl tiphint" data-tip="Реальная доля попаданий в кэш AdGuard Home за последние 24 часа для зашифрованных клиентов (DoH/DoT/DoQ), без 127.0.0.1 и заблокированной рекламы.">Cache Hit % (24ч)</div><div class="val" id="chit">—</div><div class="mini" id="chitSub">—</div></div>
     <div class="card"><div class="lbl tiphint" data-tip="Реальная задержка обработки запросов клиентов (поле Elapsed из querylog.json) за 24ч: среднее, p95 (95% запросов быстрее этого значения), а также отдельно кэш (hit) и апстрим (miss).">Задержка клиентов</div><div class="val" id="clat">—</div><div class="mini" id="clatSub">—</div></div>
     <div class="card"><div class="lbl tiphint" data-tip="Сколько раз прогревщик получал ответ с TTL ровно 30 с. При cache_optimistic_answer_ttl: 30s это часто совпадает с optimistic cache, но такой TTL может приходить и от обычных коротких записей.">Ответы с TTL 30 с</div><div class="val" id="opt30">—</div><div class="mini" id="opt30Sub">—</div></div>
@@ -1512,7 +1513,7 @@ HTML = r"""<!DOCTYPE html>
       <table>
         <thead><tr>
           <th>Домен</th>
-          <th class="tiphint" data-tip="Последний ответ, TTL и код ошибки (NXDOMAIN, SERVFAIL, REFUSED, TIMEOUT). ∅ означает пустой ответ NODATA (не ошибка). Перечёркнутые плашки отключены тумблером сверху.">Типы записей</th>
+          <th class="tiphint" data-tip="Последний ответ, TTL и статус (NXDOMAIN, SERVFAIL, REFUSED, TIMEOUT). ∅ означает пустой ответ NODATA (не ошибка). Перечёркнутые плашки отключены тумблером сверху.">Типы записей</th>
           <th class="tiphint" data-tip="Среднее время ответа локального 127.0.0.1:53 по всем замерам прогревщика.">Среднее</th>
           <th class="tiphint" data-tip="Минимальный TTL среди включённых типов записей этого домена.">Мин. TTL</th>
           <th class="tiphint" data-tip="Обратный отсчёт до следующей проверки планировщиком (с учётом паузы и эко-режима).">След. тик</th>
@@ -1608,7 +1609,7 @@ HTML = r"""<!DOCTYPE html>
     </div>
     <div class="msect">
       <h3>Виджет для Homepage</h3>
-      <div class="mini">Компактный JSON-срез без лишних массивов доступен по адресу <code class="inline">http://10.39.226.1:8088/api/summary</code> (поля: <code class="inline">ok</code>, <code class="inline">total</code>, <code class="inline">cache_hit_pct</code>, <code class="inline">client_avg_ms</code>, <code class="inline">client_p95_ms</code>, <code class="inline">warmup_rpm</code>, <code class="inline">opt30_1h</code>, <code class="inline">sleeping</code>).</div>
+      <div class="mini">Компактный JSON-срез без лишних массивов доступен по адресу <code class="inline" id="sumUrl">http://127.0.0.1:8088/api/summary</code> (поля: <code class="inline">ok</code>, <code class="inline">total</code>, <code class="inline">cache_hit_pct</code>, <code class="inline">client_avg_ms</code>, <code class="inline">client_p95_ms</code>, <code class="inline">warmup_rpm</code>, <code class="inline">opt30_1h</code>, <code class="inline">sleeping</code>).</div>
     </div>
     <div class="mfoot">
       <button class="sec" onclick="closeSettings()">Закрыть</button>
@@ -1630,9 +1631,8 @@ let lastData = null;
 let topExpanded = false;
 let showHiddenTop = false;
 let activeTab = 'domains';
-let chartOpen = true;
+let chartOpen = localStorage.getItem('chartOpen') !== '0';
 
-// ===== FLOATING TOOLTIP ENGINE =====
 const tipEl = document.getElementById('tooltip');
 let tipTarget = null;
 function placeTip(e) {
@@ -1707,10 +1707,14 @@ function hitClass(p) {
 }
 function toggleTop() { topExpanded = !topExpanded; render(); }
 function toggleShowHidden() { showHiddenTop = !showHiddenTop; render(); }
-function toggleChart() {
-  chartOpen = !chartOpen;
+function applyChartState() {
   document.getElementById('chartBox').classList.toggle('hidden', !chartOpen);
   document.getElementById('chartToggleBtn').textContent = chartOpen ? 'Свернуть' : 'Развернуть';
+}
+function toggleChart() {
+  chartOpen = !chartOpen;
+  localStorage.setItem('chartOpen', chartOpen ? '1' : '0');
+  applyChartState();
 }
 function showTab(name) {
   activeTab = name;
@@ -1979,7 +1983,6 @@ async function load() {
     bp.textContent = d.paused ? 'Возобновить' : 'Пауза';
     bp.className = d.paused ? 'sec paused' : 'sec';
 
-    // Quick toggles
     const tc = document.getElementById('tglCap');
     tc.className = 'pillbtn ' + (s.capture_enabled ? 'on' : 'warnon');
     document.getElementById('tglCapTxt').textContent = s.capture_enabled ? 'Автозахват: ВКЛ' : 'Список заморожен';
@@ -1993,7 +1996,6 @@ async function load() {
     br.disabled = d.rereading;
     br.textContent = d.rereading ? '↻ Читаю лог...' : '↻ Перечитать лог';
 
-    // KPI Cards
     const stEl = document.getElementById('st');
     stEl.textContent = d.rereading ? 'Чтение лога...' : (d.running ? 'В процессе...' : (d.paused ? 'На паузе' : 'Готов'));
     stEl.className = 'val ' + (d.paused ? 'warn' : '');
@@ -2082,6 +2084,7 @@ function openSettings() {
   document.getElementById('sQMax').value = s.quarantine_max;
   document.getElementById('sEcoH').value = s.eco_hours;
   document.getElementById('sCids').value = s.allowed_cids || '';
+  document.getElementById('sumUrl').textContent = location.origin + '/api/summary';
   document.getElementById('sMsg').textContent = '';
   document.getElementById('setModal').classList.remove('hidden');
 }
@@ -2126,6 +2129,7 @@ async function importBackup(inp) {
   inp.value = '';
 }
 
+applyChartState();
 load();
 setInterval(load, 3000);
 </script>
@@ -2207,7 +2211,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         global dirty, settings
         path = urlparse(self.path).path
         data = self._read_json(max_bytes=(1048576 if path == "/api/import" else 65536))
-        if data is None:
+        if not isinstance(data, dict):
             self._send(400, '{"ok":false,"error":"bad json or payload too large"}')
             return
         if path == "/api/run":
@@ -2313,6 +2317,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     removed += 1
                 for d in [k for k in quarantine if is_user_ignored(k, [pat])]:
                     del quarantine[d]
+                    removed += 1
                 dirty = True
                 save_all_locked(force=True)
             self._send(200, json.dumps({"ok": True, "pattern": pat, "removed": removed}, ensure_ascii=False))
