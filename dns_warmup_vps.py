@@ -13,7 +13,7 @@ import signal
 import sys
 from collections import deque, Counter
 from datetime import datetime, timezone, timedelta
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 
 # ===== БАЗОВЫЕ ПАРАМЕТРЫ СЕТИ =====
 LISTEN_HOST = "127.0.0.1"
@@ -24,6 +24,15 @@ DNS_PORT = 53
 QUERYLOG_PATH = "/opt/AdGuardHome/data/querylog.json"
 DB_FILE = "/opt/dns-warmup/db.json"
 STATE_FILE = "/opt/dns-warmup/state.json"
+LOG_FILE = "/opt/dns-warmup/events.log"
+
+LOG_MAX_BYTES = 1024 * 1024
+LOG_BACKUPS = 2
+EVENT_BUF_MAX = 500
+HEARTBEAT_INTERVAL = 900
+
+LOG_LEVELS = {"DEBUG": 10, "INFO": 20, "WARN": 30, "ERROR": 40}
+EVENT_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[([A-Z]+)\s*\] \[([a-z]+)\] (.*)$")
 
 ALLOWED_PROTOCOLS = {"doh", "dot", "doq"}
 HIT_DEDUP_SECONDS = 2
@@ -60,6 +69,7 @@ DEFAULT_SETTINGS = {
     "capture_enabled": True,
     "enabled_types": {"A": True, "HTTPS": True, "AAAA": False},
     "allowed_cids": "",
+    "log_level": "INFO",
 }
 
 DOMAIN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$")
@@ -95,8 +105,14 @@ IGNORE_PATTERNS = (
 
 lock = threading.Lock()
 log_lock = threading.Lock()
+event_lock = threading.Lock()
 stop_event = threading.Event()
 dirty = False
+
+event_buf = deque(maxlen=EVENT_BUF_MAX)
+event_seq = 0
+current_log_level = "INFO"
+prev_log_active = None
 
 db = {}
 quarantine = {}
@@ -128,6 +144,158 @@ stats = {
     "log_active": False,
     "log_lines": 0,
 }
+
+
+def _norm_log_level(raw, fallback="INFO"):
+    s = str(raw or "").strip().upper()
+    if s == "WARNING":
+        s = "WARN"
+    return s if s in LOG_LEVELS else fallback
+
+
+def _write_log_line(line):
+    try:
+        parent = os.path.dirname(LOG_FILE)
+        if parent and not os.path.exists(parent):
+            os.makedirs(parent, exist_ok=True)
+        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) >= LOG_MAX_BYTES:
+            for i in range(LOG_BACKUPS, 0, -1):
+                src_p = f"{LOG_FILE}.{i - 1}" if i > 1 else LOG_FILE
+                dst_p = f"{LOG_FILE}.{i}"
+                if os.path.exists(src_p):
+                    os.replace(src_p, dst_p)
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def log_event(lvl, cat, msg):
+    global event_seq
+    lvl_n = _norm_log_level(lvl, "INFO")
+    if LOG_LEVELS.get(lvl_n, 20) < LOG_LEVELS.get(current_log_level, 20):
+        return
+    clean_msg = str(msg).replace("\r", " ").replace("\n", " | ").strip()
+    cat_n = str(cat or "sys").strip().lower()[:16] or "sys"
+    ts_str = time.strftime("%Y-%m-%d %H:%M:%S")
+    epoch = int(time.time())
+    line = f"{ts_str} [{lvl_n:<5}] [{cat_n}] {clean_msg}"
+    with event_lock:
+        event_seq += 1
+        event_buf.appendleft({
+            "id": event_seq,
+            "ts": ts_str,
+            "epoch": epoch,
+            "lvl": lvl_n,
+            "cat": cat_n,
+            "msg": clean_msg,
+        })
+        _write_log_line(line)
+    stream = sys.stderr if lvl_n in ("WARN", "ERROR") else sys.stdout
+    try:
+        print(line, file=stream, flush=True)
+    except Exception:
+        pass
+
+
+def load_events_from_disk():
+    global event_seq
+    paths = [f"{LOG_FILE}.{i}" for i in range(LOG_BACKUPS, 0, -1)] + [LOG_FILE]
+    lines = []
+    for p in paths:
+        if not os.path.exists(p):
+            continue
+        try:
+            with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                lines.extend(f.read().splitlines())
+        except OSError:
+            continue
+    tail = lines[-EVENT_BUF_MAX:]
+    with event_lock:
+        event_buf.clear()
+        for raw in tail:
+            m = EVENT_LINE_RE.match(raw)
+            if not m:
+                continue
+            ts_str, lvl, cat, msg = m.group(1), m.group(2), m.group(3), m.group(4)
+            lvl_n = _norm_log_level(lvl, "INFO")
+            try:
+                epoch = int(time.mktime(time.strptime(ts_str, "%Y-%m-%d %H:%M:%S")))
+            except Exception:
+                epoch = 0
+            event_seq += 1
+            event_buf.appendleft({
+                "id": event_seq,
+                "ts": ts_str,
+                "epoch": epoch,
+                "lvl": lvl_n,
+                "cat": cat,
+                "msg": msg,
+            })
+
+
+def get_events_summary():
+    with event_lock:
+        warns = 0
+        errs = 0
+        last_err = None
+        last_warn = None
+        for ev in event_buf:
+            if ev["lvl"] == "ERROR":
+                errs += 1
+                if last_err is None:
+                    last_err = f"{ev['ts']} [{ev['cat']}] {ev['msg']}"
+            elif ev["lvl"] == "WARN":
+                warns += 1
+                if last_warn is None:
+                    last_warn = f"{ev['ts']} [{ev['cat']}] {ev['msg']}"
+        return {
+            "warn_count": warns,
+            "err_count": errs,
+            "last_error": last_err,
+            "last_warn": last_warn,
+            "total_buf": len(event_buf),
+        }
+
+
+def get_log_size_bytes():
+    total = 0
+    for i in range(0, LOG_BACKUPS + 1):
+        p = LOG_FILE if i == 0 else f"{LOG_FILE}.{i}"
+        try:
+            if os.path.exists(p):
+                total += os.path.getsize(p)
+        except OSError:
+            pass
+    return total
+
+
+def clear_all_logs():
+    with event_lock:
+        event_buf.clear()
+        for i in range(0, LOG_BACKUPS + 1):
+            p = LOG_FILE if i == 0 else f"{LOG_FILE}.{i}"
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+
+
+def _set_log_active(active, reason=""):
+    global prev_log_active
+    stats["log_active"] = bool(active)
+    if prev_log_active is None:
+        if not active:
+            log_event("WARN", "log", f"Query Log недоступен при запуске: {reason or QUERYLOG_PATH}")
+        else:
+            log_event("INFO", "log", f"Query Log подключён: {QUERYLOG_PATH}")
+    elif prev_log_active != active:
+        if active:
+            log_event("INFO", "log", f"Query Log снова доступен: {QUERYLOG_PATH}")
+        else:
+            log_event("WARN", "log", f"Query Log стал недоступен: {reason or QUERYLOG_PATH}")
+    prev_log_active = bool(active)
 
 
 def clamp_int(val, lo, hi, fallback):
@@ -162,6 +330,8 @@ def sanitize_settings(raw, cur):
         out["eco_hours"] = clamp_int(raw["eco_hours"], 1, 720, out["eco_hours"])
     if "capture_enabled" in raw:
         out["capture_enabled"] = bool(raw["capture_enabled"])
+    if "log_level" in raw:
+        out["log_level"] = _norm_log_level(raw["log_level"], out.get("log_level", "INFO"))
     if "allowed_cids" in raw:
         parts = [p.strip() for p in str(raw["allowed_cids"] or "").split(",") if p.strip()]
         out["allowed_cids"] = ", ".join(dict.fromkeys(parts))
@@ -371,6 +541,7 @@ def dns_query(domain, qtype="A", server=DNS_SERVER, port=DNS_PORT, timeout=2.5):
                 break
         if flags & 0x0200:
             # TC=1: ответ усечён, повторяем запрос по TCP
+            log_event("DEBUG", "warmup", f"TCP fallback (TC=1) для {domain} ({qtype})")
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as ts:
                 rem = deadline - time.perf_counter()
                 if rem <= 0:
@@ -458,11 +629,11 @@ def save_all_locked(force=False):
         atomic_write(STATE_FILE, json.dumps(st_save, ensure_ascii=False))
         dirty = False
     except Exception as e:
-        print(f"[save_error] {e}", file=sys.stderr, flush=True)
+        log_event("ERROR", "sys", f"Ошибка сохранения state/db: {e}")
 
 
 def load_all():
-    global db, log_inode, log_offset, settings, ignore_list, hourly, cid_stats, upstream_stats, slow_domains
+    global db, log_inode, log_offset, settings, ignore_list, hourly, cid_stats, upstream_stats, slow_domains, current_log_level
     if os.path.exists(STATE_FILE):
         try:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
@@ -474,6 +645,7 @@ def load_all():
             log_offset = int(saved.get("log_offset", 0) or 0)
             if isinstance(saved.get("settings"), dict):
                 settings = sanitize_settings(saved["settings"], DEFAULT_SETTINGS)
+                current_log_level = _norm_log_level(settings.get("log_level", "INFO"))
             if isinstance(saved.get("ignore_list"), list):
                 cleaned = []
                 for x in saved["ignore_list"]:
@@ -490,7 +662,7 @@ def load_all():
             if isinstance(saved.get("slow_domains"), dict):
                 slow_domains = saved["slow_domains"]
         except Exception as e:
-            print(f"[load_state_error] {e}", file=sys.stderr, flush=True)
+            log_event("ERROR", "sys", f"Ошибка чтения state.json: {e}")
     if os.path.exists(DB_FILE):
         try:
             with open(DB_FILE, "r", encoding="utf-8") as f:
@@ -498,7 +670,7 @@ def load_all():
             if isinstance(loaded, dict):
                 db = loaded
         except Exception as e:
-            print(f"[load_db_error] {e}", file=sys.stderr, flush=True)
+            log_event("ERROR", "sys", f"Ошибка чтения db.json: {e}")
             db = {}
     with lock:
         now = int(time.time())
@@ -545,7 +717,7 @@ def prune_quarantine_locked(now, need_slot=False):
 
 def prune_locked(now, need_slot=False):
     global dirty
-    removed = 0
+    evicted_names = []
     stale_days = settings["stale_days"]
     max_dom = settings["max_domains"]
     if stale_days > 0:
@@ -553,7 +725,7 @@ def prune_locked(now, need_slot=False):
         stale = [d for d, info in db.items() if not info.get("pinned") and info.get("last_seen", now) < cutoff]
         for d in stale:
             del db[d]
-            removed += 1
+            evicted_names.append(d)
     target = max(0, max_dom - 1) if need_slot else max_dom
     while len(db) > target:
         candidates = [(d, info) for d, info in db.items() if not info.get("pinned")]
@@ -564,10 +736,17 @@ def prune_locked(now, need_slot=False):
             key=lambda kv: (kv[1].get("hits", 0), kv[1].get("last_seen", 0), kv[1].get("added", 0))
         )[0]
         del db[victim]
-        removed += 1
+        evicted_names.append(victim)
+    removed = len(evicted_names)
     if removed:
         stats["evicted_count"] += removed
         dirty = True
+        if removed == 1:
+            log_event("INFO", "domain", f"Вытеснен домен (LRU/давность): {evicted_names[0]}")
+        else:
+            sample = ", ".join(evicted_names[:4])
+            tail = "…" if removed > 4 else ""
+            log_event("INFO", "domain", f"Вытеснено доменов: {removed} ({sample}{tail})")
     return removed
 
 
@@ -596,6 +775,7 @@ def touch_domain_locked(d, qtype="A", source="querylog", ts=None, force_promote=
             for tstate in info["types"].values():
                 tstate["next_run"] = 0
             dirty = True
+            log_event("INFO", "domain", f"Домен закреплён и обновлён вручную: {d}")
         quarantine.pop(d, None)
         return True, None
 
@@ -650,6 +830,7 @@ def touch_domain_locked(d, qtype="A", source="querylog", ts=None, force_promote=
 
     prune_locked(now, need_slot=True)
     if len(db) >= settings["max_domains"]:
+        log_event("WARN", "domain", f"Не добавлен {d}: все {settings['max_domains']} слотов заняты закреплёнными доменами")
         return False, "Список заполнен закреплёнными доменами"
     db[d] = {
         "added": init_added,
@@ -662,8 +843,14 @@ def touch_domain_locked(d, qtype="A", source="querylog", ts=None, force_promote=
         "source": source,
         "types": init_types
     }
+    t_str = ",".join(sorted(init_types.keys()))
     if source == "querylog":
         stats["auto_added"] += 1
+        log_event("INFO", "domain", f"Автодобавлен: {d} (откр.: {init_hits}, типы: {t_str})")
+    elif force_promote:
+        log_event("INFO", "domain", f"Перенесён из карантина и закреплён: {d} (откр.: {init_hits}, типы: {t_str})")
+    else:
+        log_event("INFO", "domain", f"Добавлен вручную и закреплён: {d} (типы: {t_str})")
     dirty = True
     return True, None
 
@@ -781,12 +968,12 @@ def read_new_querylog(tail_override=None, reset_metrics=False, blocking=False):
         return
     try:
         if not os.path.exists(QUERYLOG_PATH):
-            stats["log_active"] = False
+            _set_log_active(False, f"файл не найден ({QUERYLOG_PATH})")
             return
         try:
             st = os.stat(QUERYLOG_PATH)
-        except OSError:
-            stats["log_active"] = False
+        except OSError as e:
+            _set_log_active(False, str(e))
             return
 
         with lock:
@@ -798,8 +985,11 @@ def read_new_querylog(tail_override=None, reset_metrics=False, blocking=False):
         first_run = (cur_ino is None)
         rotated = (not first_run and (st.st_ino != cur_ino or st.st_size < cur_off))
 
+        if rotated and not force_tail:
+            log_event("INFO", "log", f"Ротация querylog.json (было {cur_off} Б, стало {st.st_size} Б)")
+
         if not force_tail and not first_run and not rotated and st.st_size == cur_off:
-            stats["log_active"] = True
+            _set_log_active(True)
             return
 
         tail_bytes = tail_override if force_tail else INITIAL_TAIL_BYTES
@@ -846,8 +1036,8 @@ def read_new_querylog(tail_override=None, reset_metrics=False, blocking=False):
                             for rec in batch:
                                 ingest_record_locked(rec, now_i, cids_filter)
                         batch.clear()
-        except OSError:
-            stats["log_active"] = False
+        except OSError as e:
+            _set_log_active(False, str(e))
             return
 
         if batch:
@@ -861,12 +1051,21 @@ def read_new_querylog(tail_override=None, reset_metrics=False, blocking=False):
             prune_analytics_locked(now_i)
             log_inode = st.st_ino
             log_offset = new_off
-            stats["log_active"] = True
             stats["log_lines"] += processed
             if processed or reset_metrics or rotated or first_run:
                 dirty = True
             if reset_metrics:
                 save_all_locked(force=True)
+            dom_cnt = len(db)
+            q_cnt = len(quarantine)
+
+        _set_log_active(True)
+        if reset_metrics:
+            log_event("INFO", "log", f"Перечитан хвост querylog.json: {processed} строк (база: {dom_cnt}, карантин: {q_cnt})")
+        elif first_run and processed:
+            log_event("INFO", "log", f"Первичный импорт querylog.json: {processed} строк (база: {dom_cnt}, карантин: {q_cnt})")
+        elif processed:
+            log_event("DEBUG", "log", f"Новые строки querylog.json: +{processed}")
     finally:
         log_lock.release()
 
@@ -876,10 +1075,13 @@ def reread_log_async():
         if stats["rereading"]:
             return False
         stats["rereading"] = True
+    log_event("INFO", "log", f"Запущено перечитывание хвоста querylog.json (до {REREAD_TAIL_BYTES // (1024 * 1024)} МБ)")
 
     def job():
         try:
             read_new_querylog(tail_override=REREAD_TAIL_BYTES, reset_metrics=True, blocking=True)
+        except Exception as e:
+            log_event("ERROR", "log", f"Сбой при перечитывании querylog.json: {e}")
         finally:
             with lock:
                 stats["rereading"] = False
@@ -890,7 +1092,10 @@ def reread_log_async():
 
 def querylog_loop():
     while not stop_event.is_set():
-        read_new_querylog(blocking=False)
+        try:
+            read_new_querylog(blocking=False)
+        except Exception as e:
+            log_event("ERROR", "sys", f"Ошибка в querylog_loop: {e}")
         stop_event.wait(LOG_POLL_INTERVAL)
 
 
@@ -933,6 +1138,7 @@ def run_warmup(force_all=False):
                     d, qt = tasks[idx[0]]
                     idx[0] += 1
                 ok, ms, ttl, note = dns_query(d, qt)
+                log_event("DEBUG", "warmup", f"{d} ({qt}): ok={ok} {ms}мс ttl={ttl} [{note}]")
                 qts = time.time()
                 with idx_lock:
                     res_map[(d, qt)] = (ok, ms, ttl, note)
@@ -946,6 +1152,12 @@ def run_warmup(force_all=False):
             t.join()
 
         done_ts = int(time.time())
+        transitions = []
+        ok_cnt = 0
+        nx_cnt = 0
+        nd_cnt = 0
+        err_cnt = 0
+
         with lock:
             min_ref = settings["min_refresh"]
             max_ref = settings["max_refresh"]
@@ -956,6 +1168,8 @@ def run_warmup(force_all=False):
                 tstate = info["types"].get(qt)
                 if tstate is None:
                     continue
+                prev_ok = tstate.get("ok")
+                prev_note = tstate.get("note", "")
                 tstate["ok"] = ok
                 tstate["ms"] = ms
                 tstate["ttl"] = ttl
@@ -963,6 +1177,12 @@ def run_warmup(force_all=False):
                 if ok:
                     tstate["ms_sum"] = tstate.get("ms_sum", 0) + ms
                     tstate["ms_count"] = tstate.get("ms_count", 0) + 1
+                    if note == "NXDOMAIN":
+                        nx_cnt += 1
+                    elif note == "nodata":
+                        nd_cnt += 1
+                    else:
+                        ok_cnt += 1
                     if ttl == 30 and note != "NXDOMAIN":
                         stats["opt30_total"] += 1
                         opt30_ts.append(done_ts)
@@ -970,15 +1190,34 @@ def run_warmup(force_all=False):
                         hb["opt30"] += 1
                     wait_s = (ttl + 2) if ttl is not None else DEFAULT_REFRESH
                     wait_s = max(min_ref, min(max_ref, wait_s))
+                    if prev_ok is False:
+                        transitions.append(("INFO", "warmup", f"Восстановлен {d} ({qt}): {note} {ms} мс, TTL {ttl if ttl is not None else '—'} с"))
+                    elif note == "NXDOMAIN" and prev_note != "NXDOMAIN" and prev_ok is not None:
+                        transitions.append(("WARN", "warmup", f"{d} ({qt}) -> NXDOMAIN за {ms} мс (SOA TTL {ttl if ttl is not None else '—'} с)"))
                 else:
+                    err_cnt += 1
                     wait_s = FAIL_RETRY
+                    if prev_ok is True or prev_ok is None or prev_note != note:
+                        transitions.append(("WARN", "warmup", f"Сбой {d} ({qt}): {note} за {ms} мс (повтор через {wait_s} с)"))
                 tstate["next_run"] = done_ts + wait_s
-            stats["duration_s"] = round(time.perf_counter() - t0, 2)
+            dur = round(time.perf_counter() - t0, 2)
+            stats["duration_s"] = dur
             stats["last_run"] = time.strftime("%Y-%m-%d %H:%M:%S")
             stats["last_batch"] = len(res_map)
             dirty = True
             if force_all:
                 save_all_locked(force=True)
+
+        for lvl, cat, msg in transitions:
+            log_event(lvl, cat, msg)
+        tag = "Ручной прогрев" if force_all else "Круг прогрева"
+        sum_msg = f"{tag}: {len(res_map)} пар за {dur} с (OK: {ok_cnt}, nodata: {nd_cnt}, NXDOMAIN: {nx_cnt}, ошибок: {err_cnt})"
+        if err_cnt > 0:
+            log_event("WARN", "warmup", sum_msg)
+        elif force_all:
+            log_event("INFO", "warmup", sum_msg)
+        else:
+            log_event("DEBUG", "warmup", sum_msg)
     finally:
         with lock:
             stats["running"] = False
@@ -986,21 +1225,42 @@ def run_warmup(force_all=False):
 
 def scheduler_loop():
     while not stop_event.is_set():
-        run_warmup(force_all=False)
+        try:
+            run_warmup(force_all=False)
+        except Exception as e:
+            log_event("ERROR", "sys", f"Ошибка в scheduler_loop: {e}")
         stop_event.wait(TICK_INTERVAL)
 
 
 def flusher_loop():
+    last_heartbeat = time.time() - HEARTBEAT_INTERVAL + 60
     while not stop_event.is_set():
         stop_event.wait(SAVE_INTERVAL)
         if stop_event.is_set():
             break
-        with lock:
-            now = int(time.time())
-            prune_quarantine_locked(now)
-            prune_analytics_locked(now)
-            prune_locked(now, need_slot=False)
-            save_all_locked(force=False)
+        try:
+            summary_line = None
+            with lock:
+                now = int(time.time())
+                prune_quarantine_locked(now)
+                prune_analytics_locked(now)
+                prune_locked(now, need_slot=False)
+                save_all_locked(force=False)
+                if time.time() - last_heartbeat >= HEARTBEAT_INTERVAL:
+                    s = build_status_locked(compact=True)
+                    hit_s = f"{s['cache_hit_pct']}%" if s["cache_hit_pct"] is not None else "—"
+                    p95_s = f"{s['client_p95_ms']} мс" if s["client_p95_ms"] is not None else "—"
+                    summary_line = (
+                        f"Сводка: доменов {s['total']}/{s['max_domains']} "
+                        f"(OK: {s['ok']}, ош.: {s['errors']}, спит: {s['sleeping']}, пауза: {s['paused_domains']}), "
+                        f"Hit {hit_s} ({s['client_queries_24h']} запр./24ч), p95 {p95_s}, "
+                        f"TTL30: {s['opt30_1h']}/ч, {s['warmup_rpm']} запр./мин, карантин: {s['quarantine']}"
+                    )
+                    last_heartbeat = time.time()
+            if summary_line:
+                log_event("INFO", "monitor", summary_line)
+        except Exception as e:
+            log_event("ERROR", "sys", f"Ошибка в flusher_loop: {e}")
 
 
 def compute_metrics_locked(now):
@@ -1090,6 +1350,7 @@ def build_status_locked(compact=False):
     now = int(time.time())
     cur_et = settings["enabled_types"]
     m = compute_metrics_locked(now)
+    ev_sum = get_events_summary()
     log_age_s = max(0, now - log_mtime) if log_mtime > 0 else None
 
     items = []
@@ -1189,6 +1450,11 @@ def build_status_locked(compact=False):
             "client_queries_24h": m["client_queries_24h"],
             "client_avg_ms": m["client_avg_ms"],
             "client_p95_ms": m["client_p95_ms"],
+            "log_level": current_log_level,
+            "log_warn_count": ev_sum["warn_count"],
+            "log_err_count": ev_sum["err_count"],
+            "last_error": ev_sum["last_error"],
+            "last_warn": ev_sum["last_warn"],
         }
 
     q_items = sorted(quarantine.items(), key=lambda kv: (-kv[1]["hits"], -kv[1]["last_seen"]))[:200]
@@ -1255,6 +1521,10 @@ def build_status_locked(compact=False):
         "ignore_list": list(ignore_list),
         "settings": json.loads(json.dumps(settings)),
         "log_age_s": log_age_s,
+        "log_level": current_log_level,
+        "log_file": LOG_FILE,
+        "log_warn_count": ev_sum["warn_count"],
+        "log_err_count": ev_sum["err_count"],
         "tick_interval": TICK_INTERVAL,
         "now": now,
         "items": items,
@@ -1381,11 +1651,22 @@ HTML = r"""<!DOCTYPE html>
   .badge.hid { color:var(--warn); border-color:rgba(245,158,11,.45); }
   .badge.sleep { color:#a78bfa; border-color:rgba(167,139,250,.45); }
   .badge.pau { color:#fb923c; border-color:rgba(251,146,60,.5); }
+  .badge.errb { color:#ef4444; border-color:rgba(239,68,68,.6); background:rgba(239,68,68,.14); font-weight:700; }
+  .badge.warnb { color:#f59e0b; border-color:rgba(245,158,11,.6); background:rgba(245,158,11,.14); font-weight:700; }
   .ok { color:var(--ok); font-weight:600; }
   .warn { color:var(--warn); font-weight:600; }
   .err { color:var(--err); font-weight:600; }
   .muted { color:var(--muted); }
   .hidden { display:none !important; }
+
+  .logtbl td { white-space:normal; word-break:break-word; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12px; vertical-align:top; padding:7px 10px; }
+  .logtbl td.nowrap { white-space:nowrap; }
+  .lb { display:inline-block; font-size:10.5px; font-weight:700; padding:1.5px 6px; border-radius:5px; border:1px solid var(--bdr); min-width:50px; text-align:center; }
+  .lb.DEBUG { color:#94a3b8; border-color:#475569; }
+  .lb.INFO { color:#38bdf8; border-color:rgba(56,189,248,.45); background:rgba(56,189,248,.08); }
+  .lb.WARN { color:#f59e0b; border-color:rgba(245,158,11,.5); background:rgba(245,158,11,.1); }
+  .lb.ERROR { color:#ef4444; border-color:rgba(239,68,68,.55); background:rgba(239,68,68,.12); }
+  .cattag { color:#cbd5e1; background:#0f172a; border:1px solid var(--bdr); border-radius:5px; padding:1.5px 6px; font-size:11px; }
 
   .agrid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:12px; }
   .acard { background:var(--card); border:1px solid var(--bdr); border-radius:12px; padding:14px; overflow-x:auto; }
@@ -1422,7 +1703,7 @@ HTML = r"""<!DOCTYPE html>
       <div class="sub" id="cfg">Загрузка...</div>
     </div>
     <div class="btns">
-      <button class="sec" onclick="openSettings()" data-tip="Открыть настройки лимитов, интервалов, эко-режима, ClientID и инструментов обслуживания (без правки файла и перезапуска службы).">Настройки</button>
+      <button class="sec" onclick="openSettings()" data-tip="Открыть настройки лимитов, интервалов, эко-режима, ClientID, уровня журнала и инструментов обслуживания.">Настройки</button>
       <button id="btnPause" class="sec" onclick="togglePause()" data-tip="Настоящая серверная пауза: временно останавливает автоматический прогрев всех доменов (кнопка «Прогреть все» продолжает работать).">Пауза</button>
       <button id="btnRun" onclick="triggerRun()" data-tip="Немедленно отправить внеочередной круг прогрева для всех активных доменов (кроме поставленных на паузу и спящих в эко-режиме).">Прогреть все</button>
     </div>
@@ -1472,6 +1753,7 @@ HTML = r"""<!DOCTYPE html>
     <button class="tab" id="tabQuarantine" onclick="showTab('quarantine')" data-tip="Кандидаты, которые ещё не набрали порог открытий (MIN_HITS). Можно заранее отправить любой домен в прогрев или кинуть мусор в игнор.">Карантин <span class="muted" id="tcQuar"></span></button>
     <button class="tab" id="tabIgnore" onclick="showTab('ignore')" data-tip="Пользовательский чёрный список доменов (хранится в state.json). Поддерживает точные домены, поддомены и части слов без точки.">Игнор-лист <span class="muted" id="tcIgn"></span></button>
     <button class="tab" id="tabAnalytics" onclick="showTab('analytics')" data-tip="Статистика, которой нет в стандартном интерфейсе AdGuard Home: зоны в базе, Cache Hit % по клиентам, победы апстримов и самые медленные домены на miss.">Аналитика</button>
+    <button class="tab" id="tabLogs" onclick="showTab('logs')" data-tip="Журнал событий, сбоев, восстановлений, ротации querylog.json и периодических сводок мониторинга. Дублируется в /opt/dns-warmup/events.log и journalctl.">Журнал <span id="tcLogs"></span></button>
   </div>
 
   <!-- TAB: DOMAINS -->
@@ -1577,6 +1859,47 @@ HTML = r"""<!DOCTYPE html>
       </div>
     </div>
   </div>
+
+  <!-- TAB: LOGS -->
+  <div id="paneLogs" class="hidden">
+    <div class="bar">
+      <select id="logLvlFilter" onchange="loadLogs()" data-tip="Фильтр отображаемых событий по важности.">
+        <option value="ALL">Все уровни</option>
+        <option value="INFO">INFO и выше</option>
+        <option value="WARN">WARN + ERROR</option>
+        <option value="ERROR">Только ERROR</option>
+        <option value="DEBUG">Только DEBUG</option>
+      </select>
+      <select id="logCatFilter" onchange="loadLogs()" data-tip="Фильтр по подсистеме службы.">
+        <option value="ALL">Все категории</option>
+        <option value="monitor">monitor (сводки)</option>
+        <option value="warmup">warmup (прогрев)</option>
+        <option value="log">log (querylog.json)</option>
+        <option value="domain">domain (база)</option>
+        <option value="cfg">cfg (настройки)</option>
+        <option value="api">api (запросы)</option>
+        <option value="sys">sys (служба)</option>
+      </select>
+      <input class="grow" id="logSearch" placeholder="Поиск по журналу..." oninput="scheduleLoadLogs()">
+      <button id="btnLogDebug" class="pillbtn off" onclick="toggleDebugLog()" data-tip="Включает запись подробных DEBUG-событий (каждый DNS-запрос прогрева и TCP fallback). После диагностики лучше выключить."><span class="pdot"></span>DEBUG: ВЫКЛ</button>
+      <button id="btnLogPause" class="sec sm" onclick="toggleLogsPause()" data-tip="Приостанавливает автообновление списка, чтобы удобно выделить и скопировать строку.">Пауза ленты</button>
+      <button class="sec sm" onclick="loadLogs()" data-tip="Обновить журнал вручную.">↻</button>
+      <button class="sec sm" onclick="downloadLogs()" data-tip="Скачать полный файл events.log (включая архивы ротации .1/.2).">Скачать .log</button>
+      <button class="danger sm" onclick="clearLogs()" data-tip="Очистить буфер в памяти и удалить файлы events.log на диске.">Очистить</button>
+    </div>
+    <div class="sub" id="logMeta" style="margin-bottom:8px">—</div>
+    <div class="tbox">
+      <table class="logtbl">
+        <thead><tr>
+          <th style="width:155px">Время</th>
+          <th style="width:78px">Уровень</th>
+          <th style="width:96px">Категория</th>
+          <th>Сообщение</th>
+        </tr></thead>
+        <tbody id="lb"></tbody>
+      </table>
+    </div>
+  </div>
 </div>
 
 <!-- SETTINGS MODAL -->
@@ -1595,6 +1918,14 @@ HTML = r"""<!DOCTYPE html>
       <div class="fg"><label class="tiphint" data-tip="Максимальное число кандидатов, которое удерживается в памяти карантина (50–5000).">Буфер карантина</label><input type="number" id="sQMax" min="50" max="5000"></div>
       <div class="fg"><label class="tiphint" data-tip="Если включён Эко-режим, незакреплённые домены старше этого срока засыпают до нового обращения клиента.">Окно эко-режима, ч</label><input type="number" id="sEcoH" min="1" max="720"></div>
       <div class="fg"><label class="tiphint" data-tip="Фильтр Client ID через запятую (например: naskell-keenetic). Пустое поле — учитывать всех зашифрованных DoH/DoT/DoQ клиентов.">ClientID фильтр (через запятую)</label><input type="text" id="sCids" placeholder="Пусто = все DoH/DoT/DoQ"></div>
+      <div class="fg"><label class="tiphint" data-tip="Минимальная важность событий, попадающих в events.log и журнал панели. INFO — оптимально для постоянной работы; DEBUG — для точечной диагностики.">Уровень журнала (LOG_LEVEL)</label>
+        <select id="sLogLvl">
+          <option value="DEBUG">DEBUG (подробный)</option>
+          <option value="INFO">INFO (обычный)</option>
+          <option value="WARN">WARN (сбои и предупреждения)</option>
+          <option value="ERROR">ERROR (только ошибки)</option>
+        </select>
+      </div>
     </div>
     <div class="msg" id="sMsg"></div>
     <div class="msect">
@@ -1608,8 +1939,8 @@ HTML = r"""<!DOCTYPE html>
       </div>
     </div>
     <div class="msect">
-      <h3>Виджет для Homepage</h3>
-      <div class="mini">Компактный JSON-срез без лишних массивов доступен по адресу <code class="inline" id="sumUrl">http://127.0.0.1:8088/api/summary</code> (поля: <code class="inline">ok</code>, <code class="inline">total</code>, <code class="inline">cache_hit_pct</code>, <code class="inline">client_avg_ms</code>, <code class="inline">client_p95_ms</code>, <code class="inline">warmup_rpm</code>, <code class="inline">opt30_1h</code>, <code class="inline">sleeping</code>).</div>
+      <h3>Виджет для Homepage и мониторинг</h3>
+      <div class="mini">Компактный JSON-срез доступен по адресу <code class="inline" id="sumUrl">http://127.0.0.1:8088/api/summary</code> (поля: <code class="inline">ok</code>, <code class="inline">total</code>, <code class="inline">cache_hit_pct</code>, <code class="inline">client_p95_ms</code>, <code class="inline">log_warn_count</code>, <code class="inline">log_err_count</code>, <code class="inline">last_error</code>). Журнал JSON: <code class="inline">/api/logs?level=WARN&amp;limit=50</code>.</div>
     </div>
     <div class="mfoot">
       <button class="sec" onclick="closeSettings()">Закрыть</button>
@@ -1627,11 +1958,16 @@ const BAN_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" str
 const PAUSE_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="9" y1="5" x2="9" y2="19"/><line x1="15" y1="5" x2="15" y2="19"/></svg>';
 const PLAY_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
 
+const TABS = ['domains', 'quarantine', 'ignore', 'analytics', 'logs'];
 let lastData = null;
 let topExpanded = false;
 let showHiddenTop = false;
-let activeTab = 'domains';
+let savedTab = localStorage.getItem('activeTab') || 'domains';
+let activeTab = TABS.includes(savedTab) ? savedTab : 'domains';
 let chartOpen = localStorage.getItem('chartOpen') !== '0';
+let logsPaused = false;
+let logDebugOn = false;
+let logTimer = null;
 
 const tipEl = document.getElementById('tooltip');
 let tipTarget = null;
@@ -1716,15 +2052,21 @@ function toggleChart() {
   localStorage.setItem('chartOpen', chartOpen ? '1' : '0');
   applyChartState();
 }
-function showTab(name) {
-  activeTab = name;
-  tipTarget = null; tipEl.classList.remove('show');
-  for (const k of ['domains','quarantine','ignore','analytics']) {
+function applyTabClasses() {
+  for (const k of TABS) {
     const cap = k.charAt(0).toUpperCase() + k.slice(1);
-    document.getElementById('pane' + cap).classList.toggle('hidden', k !== name);
-    document.getElementById('tab' + cap).classList.toggle('active', k === name);
+    document.getElementById('pane' + cap).classList.toggle('hidden', k !== activeTab);
+    document.getElementById('tab' + cap).classList.toggle('active', k === activeTab);
   }
-  render();
+}
+function showTab(name) {
+  if (!TABS.includes(name)) name = 'domains';
+  activeTab = name;
+  localStorage.setItem('activeTab', name);
+  tipTarget = null; tipEl.classList.remove('show');
+  applyTabClasses();
+  if (name === 'logs') loadLogs();
+  else render();
 }
 
 function renderChart(series) {
@@ -1913,6 +2255,58 @@ function renderAnalytics() {
     : '<tr><td colspan="4" class="muted">Нет данных — нажми «Перечитать лог»</td></tr>';
 }
 
+function scheduleLoadLogs() {
+  clearTimeout(logTimer);
+  logTimer = setTimeout(loadLogs, 150);
+}
+function toggleLogsPause() {
+  logsPaused = !logsPaused;
+  const b = document.getElementById('btnLogPause');
+  b.textContent = logsPaused ? 'Возобновить ленту' : 'Пауза ленты';
+  b.className = logsPaused ? 'sec sm paused' : 'sec sm';
+  if (!logsPaused) loadLogs();
+}
+async function toggleDebugLog() {
+  const next = logDebugOn ? 'INFO' : 'DEBUG';
+  await postJson('/api/logs/level', {level: next});
+  loadLogs();
+  load();
+}
+function downloadLogs() { window.location = '/api/logs/download'; }
+async function clearLogs() {
+  if (!confirm('Очистить журнал событий и удалить файлы events.log?')) return;
+  await postJson('/api/logs/clear');
+  loadLogs();
+  load();
+}
+async function loadLogs() {
+  try {
+    const lvl = document.getElementById('logLvlFilter').value;
+    const cat = document.getElementById('logCatFilter').value;
+    const q = document.getElementById('logSearch').value.trim();
+    const params = new URLSearchParams({level: lvl, cat: cat, q: q, limit: '250'});
+    const r = await fetch('/api/logs?' + params.toString());
+    const d = await r.json();
+    logDebugOn = (d.log_level === 'DEBUG');
+    const dbgBtn = document.getElementById('btnLogDebug');
+    if (dbgBtn) {
+      dbgBtn.className = 'pillbtn ' + (logDebugOn ? 'warnon' : 'off');
+      dbgBtn.innerHTML = `<span class="pdot"></span>${logDebugOn ? 'DEBUG: ВКЛ' : 'DEBUG: ВЫКЛ'}`;
+    }
+    const kb = ((d.log_size_bytes || 0) / 1024).toFixed(1);
+    document.getElementById('logMeta').textContent =
+      `Показано: ${d.items.length} из ${d.total_buf} · Файл: ${d.log_file} (${kb} КБ) · Уровень: ${d.log_level} · WARN: ${d.warn_count} · ERROR: ${d.err_count}`;
+    document.getElementById('lb').innerHTML = d.items.length ? d.items.map(ev => {
+      return `<tr>
+        <td class="nowrap muted">${esc(ev.ts)}</td>
+        <td class="nowrap"><span class="lb ${esc(ev.lvl)}">${esc(ev.lvl)}</span></td>
+        <td class="nowrap"><span class="cattag">${esc(ev.cat)}</span></td>
+        <td>${esc(ev.msg)}</td>
+      </tr>`;
+    }).join('') : '<tr><td colspan="4" class="muted" style="text-align:center;padding:18px">Событий по выбранному фильтру пока нет</td></tr>';
+  } catch (e) {}
+}
+
 function render() {
   if (!lastData) return;
   document.getElementById('tcDomains').textContent = `(${lastData.total_count})`;
@@ -1922,6 +2316,7 @@ function render() {
   if (activeTab === 'quarantine') { renderQuarantine(); return; }
   if (activeTab === 'ignore') { renderIgnore(); return; }
   if (activeTab === 'analytics') { renderAnalytics(); return; }
+  if (activeTab === 'logs') return;
 
   renderTop(lastData.items);
   const q = document.getElementById('searchBox').value.trim().toLowerCase();
@@ -1972,10 +2367,16 @@ async function load() {
     const d = await r.json();
     lastData = d;
     const s = d.settings;
+    logDebugOn = (d.log_level === 'DEBUG');
     const pauseLbl = d.paused ? ' · ПАУЗА' : '';
     const capLbl = s.capture_enabled ? '' : ' · СПИСОК ЗАМОРОЖЕН';
     const ecoLbl = s.eco_mode ? ` · ЭКО ${s.eco_hours}ч` : '';
-    document.getElementById('cfg').textContent = `Лимит: ${s.max_domains} · Карантин: ${s.min_hits}+ откр. · TTL: ${s.min_refresh} с–${Math.round(s.max_refresh/60)} мин · Тик: ${d.tick_interval} с${ecoLbl}${capLbl}${pauseLbl}`;
+    document.getElementById('cfg').textContent = `Лимит: ${s.max_domains} · Карантин: ${s.min_hits}+ откр. · TTL: ${s.min_refresh} с–${Math.round(s.max_refresh/60)} мин · Лог: ${d.log_level}${ecoLbl}${capLbl}${pauseLbl}`;
+
+    const lc = document.getElementById('tcLogs');
+    if (d.log_err_count > 0) lc.innerHTML = `<span class="badge errb" title="Ошибок ERROR в буфере журнала">${d.log_err_count}</span>`;
+    else if (d.log_warn_count > 0) lc.innerHTML = `<span class="badge warnb" title="Предупреждений WARN в буфере журнала">${d.log_warn_count}</span>`;
+    else lc.textContent = '';
 
     const dot = document.getElementById('liveDot');
     dot.className = 'dot ' + (!d.log_active ? 'err' : (d.paused ? 'paused' : ''));
@@ -2032,6 +2433,7 @@ async function load() {
 
     if (chartOpen) renderChart(d.hourly_24h);
     render();
+    if (activeTab === 'logs' && !logsPaused) loadLogs();
   } catch (e) {}
 }
 
@@ -2084,6 +2486,7 @@ function openSettings() {
   document.getElementById('sQMax').value = s.quarantine_max;
   document.getElementById('sEcoH').value = s.eco_hours;
   document.getElementById('sCids').value = s.allowed_cids || '';
+  document.getElementById('sLogLvl').value = s.log_level || 'INFO';
   document.getElementById('sumUrl').textContent = location.origin + '/api/summary';
   document.getElementById('sMsg').textContent = '';
   document.getElementById('setModal').classList.remove('hidden');
@@ -2099,12 +2502,14 @@ async function saveSettings() {
     quarantine_max: Number(document.getElementById('sQMax').value),
     eco_hours: Number(document.getElementById('sEcoH').value),
     allowed_cids: document.getElementById('sCids').value,
+    log_level: document.getElementById('sLogLvl').value,
   };
   const res = await postJson('/api/settings', payload);
   const msg = document.getElementById('sMsg');
   if (!res.ok) { msg.className = 'msg'; msg.textContent = res.error || 'Ошибка сохранения'; return; }
   msg.className = 'msg ok'; msg.textContent = 'Сохранено и применено!';
   load();
+  if (activeTab === 'logs') loadLogs();
   setTimeout(closeSettings, 650);
 }
 async function resetStats() {
@@ -2130,7 +2535,9 @@ async function importBackup(inp) {
 }
 
 applyChartState();
+applyTabClasses();
 load();
+if (activeTab === 'logs') loadLogs();
 setInterval(load, 3000);
 </script>
 </body>
@@ -2146,7 +2553,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        if ctype.startswith("application/json"):
+        if ctype.startswith("application/json") or ctype.startswith("text/plain"):
             self.send_header("Cache-Control", "no-store")
         if extra_headers:
             for k, v in extra_headers.items():
@@ -2165,251 +2572,366 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return None
 
     def do_GET(self):
-        path = urlparse(self.path).path
-        if path == "/":
-            self._send(200, HTML, "text/html; charset=utf-8")
-        elif path == "/api/status":
-            with lock:
-                payload = build_status_locked(compact=False)
-            self._send(200, json.dumps(payload, ensure_ascii=False))
-        elif path == "/api/summary":
-            with lock:
-                payload = build_status_locked(compact=True)
-            self._send(200, json.dumps(payload, ensure_ascii=False))
-        elif path == "/api/export":
-            with lock:
-                export_obj = {
-                    "version": 2,
-                    "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    "settings": json.loads(json.dumps(settings)),
-                    "ignore_list": list(ignore_list),
-                    "domains": {
-                        d: {
-                            "added": info.get("added", 0),
-                            "last_seen": info.get("last_seen", 0),
-                            "last_hit_ts": info.get("last_hit_ts", 0),
-                            "hits": info.get("hits", 0),
-                            "pinned": bool(info.get("pinned", False)),
-                            "hide_top": bool(info.get("hide_top", False)),
-                            "paused": bool(info.get("paused", False)),
-                            "source": info.get("source", "querylog"),
-                            "types": list(info.get("types", {"A": {}}).keys()),
-                        }
-                        for d, info in db.items()
-                    },
-                }
-            fname = f"dns-warmup-backup-{time.strftime('%Y-%m-%d')}.json"
-            self._send(
-                200,
-                json.dumps(export_obj, ensure_ascii=False, indent=2),
-                extra_headers={"Content-Disposition": f'attachment; filename="{fname}"'},
-            )
-        else:
-            self._send(404, '{"error":"not found"}')
-
-    def do_POST(self):
-        global dirty, settings
-        path = urlparse(self.path).path
-        data = self._read_json(max_bytes=(1048576 if path == "/api/import" else 65536))
-        if not isinstance(data, dict):
-            self._send(400, '{"ok":false,"error":"bad json or payload too large"}')
-            return
-        if path == "/api/run":
-            with lock:
-                already = stats["running"]
-            if not already:
-                threading.Thread(target=run_warmup, kwargs={"force_all": True}, daemon=True).start()
-            self._send(200, '{"ok":true}')
-        elif path == "/api/pause":
-            with lock:
-                stats["paused"] = not stats["paused"]
-                val = stats["paused"]
-                dirty = True
-                save_all_locked(force=True)
-            self._send(200, json.dumps({"ok": True, "paused": val}))
-        elif path == "/api/capture/toggle":
-            with lock:
-                settings["capture_enabled"] = not settings["capture_enabled"]
-                val = settings["capture_enabled"]
-                dirty = True
-                save_all_locked(force=True)
-            self._send(200, json.dumps({"ok": True, "capture_enabled": val}))
-        elif path == "/api/eco/toggle":
-            with lock:
-                settings["eco_mode"] = not settings["eco_mode"]
-                val = settings["eco_mode"]
-                dirty = True
-                save_all_locked(force=True)
-            self._send(200, json.dumps({"ok": True, "eco_mode": val}))
-        elif path == "/api/types/toggle":
-            t = str(data.get("type", "")).strip().upper()
-            if t not in ALL_QTYPES:
-                self._send(400, '{"ok":false,"error":"Неизвестный тип"}')
-                return
-            with lock:
-                et = dict(settings["enabled_types"])
-                et[t] = not bool(et.get(t, False))
-                if not any(et.values()):
-                    self._send(200, json.dumps({"ok": False, "error": "Нужно оставить включённым хотя бы один тип записи"}, ensure_ascii=False))
-                    return
-                settings["enabled_types"] = et
-                dirty = True
-                save_all_locked(force=True)
-            self._send(200, json.dumps({"ok": True, "enabled_types": et}))
-        elif path == "/api/settings":
-            with lock:
-                settings = sanitize_settings(data, settings)
-                now = int(time.time())
-                prune_quarantine_locked(now, need_slot=False)
-                prune_locked(now, need_slot=False)
-                dirty = True
-                save_all_locked(force=True)
-                out = json.loads(json.dumps(settings))
-            self._send(200, json.dumps({"ok": True, "settings": out}))
-        elif path == "/api/domains/add":
-            ok, err = touch_domain(data.get("domain", ""), qtype="A", source="manual")
-            self._send(200, json.dumps({"ok": ok, "error": err}, ensure_ascii=False))
-        elif path == "/api/domains/hide_top":
-            d = str(data.get("domain", "")).strip().lower()
-            with lock:
-                if d in db:
-                    db[d]["hide_top"] = not bool(db[d].get("hide_top", False))
-                    dirty = True
-                    save_all_locked(force=True)
-            self._send(200, '{"ok":true}')
-        elif path == "/api/domains/pause":
-            d = str(data.get("domain", "")).strip().lower()
-            with lock:
-                if d in db:
-                    db[d]["paused"] = not bool(db[d].get("paused", False))
-                    dirty = True
-                    save_all_locked(force=True)
-            self._send(200, '{"ok":true}')
-        elif path == "/api/domains/pin":
-            d = str(data.get("domain", "")).strip().lower()
-            with lock:
-                if d in db:
-                    db[d]["pinned"] = not db[d].get("pinned", False)
-                    dirty = True
-                    save_all_locked(force=True)
-            self._send(200, '{"ok":true}')
-        elif path == "/api/domains/del":
-            d = str(data.get("domain", "")).strip().lower()
-            with lock:
-                if d in db:
-                    del db[d]
-                    dirty = True
-                    save_all_locked(force=True)
-            self._send(200, '{"ok":true}')
-        elif path == "/api/domains/ignore" or path == "/api/ignore/add":
-            raw = data.get("domain", data.get("pattern", ""))
-            pat = normalize_ignore_item(raw)
-            if not pat:
-                self._send(200, json.dumps({"ok": False, "error": "Некорректный домен или шаблон"}, ensure_ascii=False))
-                return
-            removed = 0
-            with lock:
-                if pat not in ignore_list:
-                    ignore_list.append(pat)
-                    ignore_list.sort()
-                for d in [k for k in db if is_user_ignored(k, [pat])]:
-                    del db[d]
-                    removed += 1
-                for d in [k for k in quarantine if is_user_ignored(k, [pat])]:
-                    del quarantine[d]
-                    removed += 1
-                dirty = True
-                save_all_locked(force=True)
-            self._send(200, json.dumps({"ok": True, "pattern": pat, "removed": removed}, ensure_ascii=False))
-        elif path == "/api/ignore/del":
-            pat = normalize_ignore_item(data.get("pattern", ""))
-            with lock:
-                if pat in ignore_list:
-                    ignore_list.remove(pat)
-                    dirty = True
-                    save_all_locked(force=True)
-            self._send(200, '{"ok":true}')
-        elif path == "/api/quarantine/promote":
-            d = valid_domain_static(data.get("domain", ""))
-            if not d:
-                self._send(200, json.dumps({"ok": False, "error": "Некорректный домен"}, ensure_ascii=False))
-                return
-            with lock:
-                ok, err = touch_domain_locked(d, qtype="A", source="querylog", ts=int(time.time()), force_promote=True)
-                if ok:
-                    dirty = True
-                    save_all_locked(force=True)
-            self._send(200, json.dumps({"ok": ok, "error": err}, ensure_ascii=False))
-        elif path == "/api/maintenance/reread_log":
-            started = reread_log_async()
-            self._send(200, json.dumps({"ok": started}))
-        elif path == "/api/maintenance/reset_stats":
-            with lock:
-                for info in db.values():
-                    info["hits"] = 0
-                    for tstate in info.get("types", {}).values():
-                        tstate["ms_sum"] = 0
-                        tstate["ms_count"] = 0
-                hourly.clear()
-                cid_stats.clear()
-                upstream_stats.clear()
-                slow_domains.clear()
-                elapsed_samples.clear()
-                opt30_ts.clear()
-                stats["auto_added"] = 0
-                stats["evicted_count"] = 0
-                stats["filtered_skipped"] = 0
-                stats["opt30_total"] = 0
-                dirty = True
-                save_all_locked(force=True)
-            self._send(200, '{"ok":true}')
-        elif path == "/api/import":
-            imported = 0
-            with lock:
-                if isinstance(data.get("settings"), dict):
-                    settings = sanitize_settings(data["settings"], settings)
-                if isinstance(data.get("ignore_list"), list):
-                    for x in data["ignore_list"]:
-                        nx = normalize_ignore_item(x)
-                        if nx and nx not in ignore_list:
-                            ignore_list.append(nx)
-                    ignore_list.sort()
-                doms = data.get("domains")
-                if isinstance(doms, dict):
-                    now = int(time.time())
-                    for raw_d, info in doms.items():
-                        d = valid_domain_static(raw_d)
-                        if not d or is_user_ignored(d, ignore_list) or not isinstance(info, dict):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        try:
+            if path == "/":
+                self._send(200, HTML, "text/html; charset=utf-8")
+            elif path == "/favicon.ico":
+                self.send_response(204)
+                self.end_headers()
+            elif path == "/api/status":
+                with lock:
+                    payload = build_status_locked(compact=False)
+                self._send(200, json.dumps(payload, ensure_ascii=False))
+            elif path == "/api/summary":
+                with lock:
+                    payload = build_status_locked(compact=True)
+                self._send(200, json.dumps(payload, ensure_ascii=False))
+            elif path == "/api/logs":
+                qs = parse_qs(parsed.query)
+                lvl_f = _norm_log_level(qs.get("level", ["ALL"])[0], "ALL") if str(qs.get("level", ["ALL"])[0]).upper() != "ALL" else "ALL"
+                cat_f = str(qs.get("cat", ["ALL"])[0] or "ALL").strip().lower()
+                q_f = str(qs.get("q", [""])[0] or "").strip().lower()
+                limit = clamp_int(qs.get("limit", [250])[0], 10, 500, 250)
+                with event_lock:
+                    warns = 0
+                    errs = 0
+                    items = []
+                    for ev in event_buf:
+                        if ev["lvl"] == "WARN":
+                            warns += 1
+                        elif ev["lvl"] == "ERROR":
+                            errs += 1
+                        if len(items) >= limit:
                             continue
-                        tlist = info.get("types", ["A"])
-                        if isinstance(tlist, dict):
-                            tlist = list(tlist.keys())
-                        clean_types = {t: new_type_state() for t in tlist if t in ALL_QTYPES} or {"A": new_type_state()}
-                        if d in db:
-                            db[d]["pinned"] = bool(info.get("pinned", db[d].get("pinned", False)))
-                            db[d]["hide_top"] = bool(info.get("hide_top", db[d].get("hide_top", False)))
-                            db[d]["paused"] = bool(info.get("paused", db[d].get("paused", False)))
-                            for t, ts_obj in clean_types.items():
-                                db[d]["types"].setdefault(t, ts_obj)
-                        else:
-                            db[d] = {
-                                "added": int(info.get("added", now) or now),
-                                "last_seen": int(info.get("last_seen", now) or now),
-                                "last_hit_ts": int(info.get("last_hit_ts", now) or now),
-                                "hits": int(info.get("hits", 0) or 0),
+                        if lvl_f == "DEBUG" and ev["lvl"] != "DEBUG":
+                            continue
+                        elif lvl_f == "ERROR" and ev["lvl"] != "ERROR":
+                            continue
+                        elif lvl_f in ("INFO", "WARN") and LOG_LEVELS.get(ev["lvl"], 20) < LOG_LEVELS[lvl_f]:
+                            continue
+                        if cat_f != "all" and ev["cat"] != cat_f:
+                            continue
+                        if q_f and q_f not in ev["msg"].lower() and q_f not in ev["cat"].lower() and q_f not in ev["ts"].lower():
+                            continue
+                        items.append(ev)
+                    total_buf = len(event_buf)
+                payload = {
+                    "log_file": LOG_FILE,
+                    "log_level": current_log_level,
+                    "log_size_bytes": get_log_size_bytes(),
+                    "warn_count": warns,
+                    "err_count": errs,
+                    "total_buf": total_buf,
+                    "items": items,
+                }
+                self._send(200, json.dumps(payload, ensure_ascii=False))
+            elif path == "/api/logs/download":
+                chunks = []
+                for i in range(LOG_BACKUPS, -1, -1):
+                    p = LOG_FILE if i == 0 else f"{LOG_FILE}.{i}"
+                    if os.path.exists(p):
+                        try:
+                            with open(p, "rb") as f:
+                                chunks.append(f.read())
+                        except OSError:
+                            pass
+                fname = f"dns-warmup-{time.strftime('%Y-%m-%d')}.log"
+                self._send(
+                    200,
+                    b"".join(chunks),
+                    ctype="text/plain; charset=utf-8",
+                    extra_headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+                )
+            elif path == "/api/export":
+                with lock:
+                    dom_cnt = len(db)
+                    export_obj = {
+                        "version": 2,
+                        "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "settings": json.loads(json.dumps(settings)),
+                        "ignore_list": list(ignore_list),
+                        "domains": {
+                            d: {
+                                "added": info.get("added", 0),
+                                "last_seen": info.get("last_seen", 0),
+                                "last_hit_ts": info.get("last_hit_ts", 0),
+                                "hits": info.get("hits", 0),
                                 "pinned": bool(info.get("pinned", False)),
                                 "hide_top": bool(info.get("hide_top", False)),
                                 "paused": bool(info.get("paused", False)),
-                                "source": str(info.get("source", "manual")),
-                                "types": clean_types,
+                                "source": info.get("source", "querylog"),
+                                "types": list(info.get("types", {"A": {}}).keys()),
                             }
-                        imported += 1
-                prune_locked(int(time.time()), need_slot=False)
-                dirty = True
-                save_all_locked(force=True)
-            self._send(200, json.dumps({"ok": True, "imported": imported}))
-        else:
-            self._send(404, '{"error":"not found"}')
+                            for d, info in db.items()
+                        },
+                    }
+                log_event("INFO", "cfg", f"Экспортирован бэкап JSON ({dom_cnt} доменов)")
+                fname = f"dns-warmup-backup-{time.strftime('%Y-%m-%d')}.json"
+                self._send(
+                    200,
+                    json.dumps(export_obj, ensure_ascii=False, indent=2),
+                    extra_headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+                )
+            else:
+                self._send(404, '{"error":"not found"}')
+        except Exception as e:
+            log_event("ERROR", "api", f"GET {path}: {e}")
+            self._send(500, '{"error":"internal error"}')
+
+    def do_POST(self):
+        global dirty, settings, current_log_level
+        path = urlparse(self.path).path
+        try:
+            data = self._read_json(max_bytes=(1048576 if path == "/api/import" else 65536))
+            if not isinstance(data, dict):
+                log_event("WARN", "api", f"Отклонён POST {path}: некорректный JSON или превышен размер")
+                self._send(400, '{"ok":false,"error":"bad json or payload too large"}')
+                return
+            if path == "/api/run":
+                with lock:
+                    already = stats["running"]
+                if not already:
+                    log_event("INFO", "cfg", "Запущен внеочередной ручной прогрев")
+                    threading.Thread(target=run_warmup, kwargs={"force_all": True}, daemon=True).start()
+                self._send(200, '{"ok":true}')
+            elif path == "/api/pause":
+                with lock:
+                    stats["paused"] = not stats["paused"]
+                    val = stats["paused"]
+                    dirty = True
+                    save_all_locked(force=True)
+                log_event("INFO", "cfg", "Глобальный прогрев поставлен на ПАУЗУ" if val else "Глобальный прогрев возобновлён")
+                self._send(200, json.dumps({"ok": True, "paused": val}))
+            elif path == "/api/capture/toggle":
+                with lock:
+                    settings["capture_enabled"] = not settings["capture_enabled"]
+                    val = settings["capture_enabled"]
+                    dirty = True
+                    save_all_locked(force=True)
+                log_event("INFO", "cfg", "Автозахват доменов: ВКЛ" if val else "Автозахват доменов: ВЫКЛ (список заморожен)")
+                self._send(200, json.dumps({"ok": True, "capture_enabled": val}))
+            elif path == "/api/eco/toggle":
+                with lock:
+                    settings["eco_mode"] = not settings["eco_mode"]
+                    val = settings["eco_mode"]
+                    eh = settings["eco_hours"]
+                    dirty = True
+                    save_all_locked(force=True)
+                log_event("INFO", "cfg", f"Эко-режим: {'ВКЛ (' + str(eh) + ' ч)' if val else 'ВЫКЛ'}")
+                self._send(200, json.dumps({"ok": True, "eco_mode": val}))
+            elif path == "/api/types/toggle":
+                t = str(data.get("type", "")).strip().upper()
+                if t not in ALL_QTYPES:
+                    log_event("WARN", "api", f"POST /api/types/toggle: неизвестный тип {t!r}")
+                    self._send(400, '{"ok":false,"error":"Неизвестный тип"}')
+                    return
+                with lock:
+                    et = dict(settings["enabled_types"])
+                    et[t] = not bool(et.get(t, False))
+                    if not any(et.values()):
+                        self._send(200, json.dumps({"ok": False, "error": "Нужно оставить включённым хотя бы один тип записи"}, ensure_ascii=False))
+                        return
+                    settings["enabled_types"] = et
+                    new_v = et[t]
+                    dirty = True
+                    save_all_locked(force=True)
+                log_event("INFO", "cfg", f"Тип записи {t}: {'ВКЛ' if new_v else 'ВЫКЛ'}")
+                self._send(200, json.dumps({"ok": True, "enabled_types": et}))
+            elif path == "/api/settings":
+                with lock:
+                    old_lvl = current_log_level
+                    settings = sanitize_settings(data, settings)
+                    current_log_level = _norm_log_level(settings.get("log_level", "INFO"))
+                    now = int(time.time())
+                    prune_quarantine_locked(now, need_slot=False)
+                    prune_locked(now, need_slot=False)
+                    dirty = True
+                    save_all_locked(force=True)
+                    out = json.loads(json.dumps(settings))
+                log_event("INFO", "cfg", f"Настройки обновлены: лимит={out['max_domains']}, карантин={out['min_hits']}+, TTL={out['min_refresh']}-{out['max_refresh']}с, эко={out['eco_hours']}ч, лог={old_lvl}->{current_log_level}")
+                self._send(200, json.dumps({"ok": True, "settings": out}))
+            elif path == "/api/logs/level":
+                raw_lvl = str(data.get("level", "")).strip().upper()
+                if raw_lvl == "WARNING":
+                    raw_lvl = "WARN"
+                if raw_lvl not in LOG_LEVELS:
+                    self._send(400, '{"ok":false,"error":"unknown level"}')
+                    return
+                with lock:
+                    old_lvl = current_log_level
+                    settings["log_level"] = raw_lvl
+                    current_log_level = raw_lvl
+                    dirty = True
+                    save_all_locked(force=True)
+                log_event("INFO", "cfg", f"Уровень журнала изменён: {old_lvl} -> {current_log_level}")
+                self._send(200, json.dumps({"ok": True, "log_level": current_log_level}))
+            elif path == "/api/logs/clear":
+                clear_all_logs()
+                log_event("INFO", "cfg", "Журнал событий очищен вручную")
+                self._send(200, '{"ok":true}')
+            elif path == "/api/domains/add":
+                ok, err = touch_domain(data.get("domain", ""), qtype="A", source="manual")
+                self._send(200, json.dumps({"ok": ok, "error": err}, ensure_ascii=False))
+            elif path == "/api/domains/hide_top":
+                d = str(data.get("domain", "")).strip().lower()
+                with lock:
+                    if d in db:
+                        db[d]["hide_top"] = not bool(db[d].get("hide_top", False))
+                        val = db[d]["hide_top"]
+                        dirty = True
+                        save_all_locked(force=True)
+                        log_event("INFO", "domain", f"{d}: {'скрыт из топа' if val else 'возвращён в топ'}")
+                self._send(200, '{"ok":true}')
+            elif path == "/api/domains/pause":
+                d = str(data.get("domain", "")).strip().lower()
+                with lock:
+                    if d in db:
+                        db[d]["paused"] = not bool(db[d].get("paused", False))
+                        val = db[d]["paused"]
+                        dirty = True
+                        save_all_locked(force=True)
+                        log_event("INFO", "domain", f"{d}: {'поставлен на паузу' if val else 'снят с паузы'}")
+                self._send(200, '{"ok":true}')
+            elif path == "/api/domains/pin":
+                d = str(data.get("domain", "")).strip().lower()
+                with lock:
+                    if d in db:
+                        db[d]["pinned"] = not db[d].get("pinned", False)
+                        val = db[d]["pinned"]
+                        dirty = True
+                        save_all_locked(force=True)
+                        log_event("INFO", "domain", f"{d}: {'закреплён ★' if val else 'откреплён ☆'}")
+                self._send(200, '{"ok":true}')
+            elif path == "/api/domains/del":
+                d = str(data.get("domain", "")).strip().lower()
+                with lock:
+                    if d in db:
+                        del db[d]
+                        dirty = True
+                        save_all_locked(force=True)
+                        log_event("INFO", "domain", f"Удалён из базы вручную: {d}")
+                self._send(200, '{"ok":true}')
+            elif path == "/api/domains/ignore" or path == "/api/ignore/add":
+                raw = data.get("domain", data.get("pattern", ""))
+                pat = normalize_ignore_item(raw)
+                if not pat:
+                    self._send(200, json.dumps({"ok": False, "error": "Некорректный домен или шаблон"}, ensure_ascii=False))
+                    return
+                removed = 0
+                with lock:
+                    if pat not in ignore_list:
+                        ignore_list.append(pat)
+                        ignore_list.sort()
+                    for d in [k for k in db if is_user_ignored(k, [pat])]:
+                        del db[d]
+                        removed += 1
+                    for d in [k for k in quarantine if is_user_ignored(k, [pat])]:
+                        del quarantine[d]
+                        removed += 1
+                    dirty = True
+                    save_all_locked(force=True)
+                log_event("INFO", "domain", f"Добавлен в игнор-лист: {pat} (удалено из базы/карантина: {removed})")
+                self._send(200, json.dumps({"ok": True, "pattern": pat, "removed": removed}, ensure_ascii=False))
+            elif path == "/api/ignore/del":
+                pat = normalize_ignore_item(data.get("pattern", ""))
+                with lock:
+                    if pat in ignore_list:
+                        ignore_list.remove(pat)
+                        dirty = True
+                        save_all_locked(force=True)
+                        log_event("INFO", "domain", f"Удалён из игнор-листа: {pat}")
+                self._send(200, '{"ok":true}')
+            elif path == "/api/quarantine/promote":
+                d = valid_domain_static(data.get("domain", ""))
+                if not d:
+                    self._send(200, json.dumps({"ok": False, "error": "Некорректный домен"}, ensure_ascii=False))
+                    return
+                with lock:
+                    ok, err = touch_domain_locked(d, qtype="A", source="querylog", ts=int(time.time()), force_promote=True)
+                    if ok:
+                        dirty = True
+                        save_all_locked(force=True)
+                self._send(200, json.dumps({"ok": ok, "error": err}, ensure_ascii=False))
+            elif path == "/api/maintenance/reread_log":
+                started = reread_log_async()
+                self._send(200, json.dumps({"ok": started}))
+            elif path == "/api/maintenance/reset_stats":
+                with lock:
+                    for info in db.values():
+                        info["hits"] = 0
+                        for tstate in info.get("types", {}).values():
+                            tstate["ms_sum"] = 0
+                            tstate["ms_count"] = 0
+                    hourly.clear()
+                    cid_stats.clear()
+                    upstream_stats.clear()
+                    slow_domains.clear()
+                    elapsed_samples.clear()
+                    opt30_ts.clear()
+                    stats["auto_added"] = 0
+                    stats["evicted_count"] = 0
+                    stats["filtered_skipped"] = 0
+                    stats["opt30_total"] = 0
+                    dirty = True
+                    save_all_locked(force=True)
+                log_event("INFO", "cfg", "Счётчики, графики и аналитика сброшены вручную")
+                self._send(200, '{"ok":true}')
+            elif path == "/api/import":
+                imported = 0
+                with lock:
+                    if isinstance(data.get("settings"), dict):
+                        settings = sanitize_settings(data["settings"], settings)
+                        current_log_level = _norm_log_level(settings.get("log_level", "INFO"))
+                    if isinstance(data.get("ignore_list"), list):
+                        for x in data["ignore_list"]:
+                            nx = normalize_ignore_item(x)
+                            if nx and nx not in ignore_list:
+                                ignore_list.append(nx)
+                        ignore_list.sort()
+                    doms = data.get("domains")
+                    if isinstance(doms, dict):
+                        now = int(time.time())
+                        for raw_d, info in doms.items():
+                            d = valid_domain_static(raw_d)
+                            if not d or is_user_ignored(d, ignore_list) or not isinstance(info, dict):
+                                continue
+                            tlist = info.get("types", ["A"])
+                            if isinstance(tlist, dict):
+                                tlist = list(tlist.keys())
+                            clean_types = {t: new_type_state() for t in tlist if t in ALL_QTYPES} or {"A": new_type_state()}
+                            if d in db:
+                                db[d]["pinned"] = bool(info.get("pinned", db[d].get("pinned", False)))
+                                db[d]["hide_top"] = bool(info.get("hide_top", db[d].get("hide_top", False)))
+                                db[d]["paused"] = bool(info.get("paused", db[d].get("paused", False)))
+                                for t, ts_obj in clean_types.items():
+                                    db[d]["types"].setdefault(t, ts_obj)
+                            else:
+                                db[d] = {
+                                    "added": int(info.get("added", now) or now),
+                                    "last_seen": int(info.get("last_seen", now) or now),
+                                    "last_hit_ts": int(info.get("last_hit_ts", now) or now),
+                                    "hits": int(info.get("hits", 0) or 0),
+                                    "pinned": bool(info.get("pinned", False)),
+                                    "hide_top": bool(info.get("hide_top", False)),
+                                    "paused": bool(info.get("paused", False)),
+                                    "source": str(info.get("source", "manual")),
+                                    "types": clean_types,
+                                }
+                            imported += 1
+                    prune_locked(int(time.time()), need_slot=False)
+                    dirty = True
+                    save_all_locked(force=True)
+                    dom_total = len(db)
+                log_event("INFO", "cfg", f"Импорт JSON завершён: обработано {imported}, всего в базе {dom_total}")
+                self._send(200, json.dumps({"ok": True, "imported": imported}))
+            else:
+                log_event("WARN", "api", f"Неизвестный POST-маршрут: {path}")
+                self._send(404, '{"error":"not found"}')
+        except Exception as e:
+            log_event("ERROR", "api", f"POST {path}: {e}")
+            self._send(500, '{"ok":false,"error":"internal error"}')
 
 
 class ThreadedServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
@@ -2424,16 +2946,22 @@ def shutdown_handler(signum, frame):
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, shutdown_handler)
     signal.signal(signal.SIGINT, shutdown_handler)
+    load_events_from_disk()
     load_all()
+    log_event(
+        "INFO",
+        "sys",
+        f"Старт DNS Warmup VPS v2 (http://{LISTEN_HOST}:{LISTEN_PORT}, лог: {LOG_FILE}, уровень: {current_log_level}, база: {len(db)}, карантин: {len(quarantine)})",
+    )
     read_new_querylog(blocking=True)
     threading.Thread(target=querylog_loop, daemon=True).start()
     threading.Thread(target=scheduler_loop, daemon=True).start()
     threading.Thread(target=flusher_loop, daemon=True).start()
     httpd = ThreadedServer((LISTEN_HOST, LISTEN_PORT), Handler)
-    print(f"DNS Warmup VPS v2 listening on http://{LISTEN_HOST}:{LISTEN_PORT}", flush=True)
     try:
         httpd.serve_forever()
     finally:
+        log_event("INFO", "sys", "Остановка DNS Warmup VPS v2, сохраняю состояние…")
         stop_event.set()
         with lock:
             save_all_locked(force=True)
