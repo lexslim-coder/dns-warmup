@@ -34,7 +34,10 @@ HEARTBEAT_INTERVAL = 900
 LOG_LEVELS = {"DEBUG": 10, "INFO": 20, "WARN": 30, "ERROR": 40}
 EVENT_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[([A-Z]+)\s*\] \[([a-z]+)\] (.*)$")
 
-ALLOWED_PROTOCOLS = {"doh", "dot", "doq"}
+# AdGuard Home leaves CP empty for plain DNS (UDP/TCP) and only fills it for
+# encrypted protocols ("doh", "dot", "doq", "dnscrypt").  All of them are
+# counted: the daemon's own queries are already excluded by IP below.
+ALLOWED_PROTOCOLS = {"", "doh", "dot", "doq", "dnscrypt"}
 HIT_DEDUP_SECONDS = 2
 INITIAL_TAIL_BYTES = 4 * 1024 * 1024
 REREAD_TAIL_BYTES = 16 * 1024 * 1024
@@ -365,7 +368,9 @@ def is_user_ignored(d, ig_list):
             if d == p or d.endswith("." + p):
                 return True
         else:
-            if p in d:
+            # Match whole labels only: a short pattern such as "ad" must not
+            # swallow "adobe.com", "readme.io" and the like.
+            if p in d.split("."):
                 return True
     return False
 
@@ -531,7 +536,7 @@ def dns_query(domain, qtype="A", server=DNS_SERVER, port=DNS_PORT, timeout=2.5):
                 if rem <= 0:
                     raise socket.timeout()
                 s.settimeout(rem)
-                data, _ = s.recvfrom(4096)
+                data, _ = s.recvfrom(65535)
                 if len(data) < 12:
                     continue
                 rid, flags = struct.unpack("!HH", data[:4])
@@ -597,9 +602,18 @@ def dns_query(domain, qtype="A", server=DNS_SERVER, port=DNS_PORT, timeout=2.5):
 
 def atomic_write(path, content):
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(content)
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def save_all_locked(force=False):
@@ -617,6 +631,7 @@ def save_all_locked(force=False):
             "evicted_count": stats["evicted_count"],
             "filtered_skipped": stats["filtered_skipped"],
             "opt30_total": stats["opt30_total"],
+            "log_lines": stats["log_lines"],
             "log_inode": log_inode,
             "log_offset": log_offset,
             "settings": settings,
@@ -638,7 +653,7 @@ def load_all():
         try:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
                 saved = json.load(f)
-            for k in ("paused", "last_run", "last_batch", "duration_s", "auto_added", "evicted_count", "filtered_skipped", "opt30_total"):
+            for k in ("paused", "last_run", "last_batch", "duration_s", "auto_added", "evicted_count", "filtered_skipped", "opt30_total", "log_lines"):
                 if k in saved:
                     stats[k] = saved[k]
             log_inode = saved.get("log_inode")
@@ -668,7 +683,11 @@ def load_all():
             with open(DB_FILE, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
             if isinstance(loaded, dict):
-                db = loaded
+                # Drop corrupt entries instead of crashing on the next prune/status call.
+                db = {k: v for k, v in loaded.items() if isinstance(v, dict)}
+                dropped = len(loaded) - len(db)
+                if dropped:
+                    log_event("WARN", "sys", f"Пропущено битых записей db.json: {dropped}")
         except Exception as e:
             log_event("ERROR", "sys", f"Ошибка чтения db.json: {e}")
             db = {}
@@ -875,7 +894,7 @@ def ingest_record_locked(rec, now_i, cids_filter):
     ip = str(rec.get("IP", "")).strip()
     if ip in ("", "127.0.0.1", "::1"):
         return
-    cp = str(rec.get("CP", "")).strip().lower()
+    cp = str(rec.get("CP") or "").strip().lower()
     if ALLOWED_PROTOCOLS and cp not in ALLOWED_PROTOCOLS:
         return
     cid = str(rec.get("CID", "")).strip() or ip
