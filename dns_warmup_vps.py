@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import http.server
+import hmac
 import socketserver
 import json
 import socket
@@ -20,6 +21,11 @@ LISTEN_HOST = "127.0.0.1"
 LISTEN_PORT = 8088
 DNS_SERVER = "127.0.0.1"
 DNS_PORT = 53
+
+# ===== ДОСТУП К ПАНЕЛИ =====
+# Токен доступа к /api/*. Пусто = авторизация отключена (в логе при старте будет WARN).
+# Инсталлятор генерирует случайный токен и подставляет сюда; панель запросит его при первом открытии.
+AUTH_TOKEN=""
 
 QUERYLOG_PATH = "/opt/AdGuardHome/data/querylog.json"
 DB_FILE = "/opt/dns-warmup/db.json"
@@ -2272,7 +2278,7 @@ async function toggleDebugLog() {
   loadLogs();
   load();
 }
-function downloadLogs() { window.location = '/api/logs/download'; }
+function downloadLogs() { window.location = '/api/logs/download' + (getToken() ? '?token=' + encodeURIComponent(getToken()) : ''); }
 async function clearLogs() {
   if (!confirm('Очистить журнал событий и удалить файлы events.log?')) return;
   await postJson('/api/logs/clear');
@@ -2285,7 +2291,7 @@ async function loadLogs() {
     const cat = document.getElementById('logCatFilter').value;
     const q = document.getElementById('logSearch').value.trim();
     const params = new URLSearchParams({level: lvl, cat: cat, q: q, limit: '250'});
-    const r = await fetch('/api/logs?' + params.toString());
+    const r = await guardedFetch('/api/logs?' + params.toString());
     const d = await r.json();
     logDebugOn = (d.log_level === 'DEBUG');
     const dbgBtn = document.getElementById('btnLogDebug');
@@ -2363,7 +2369,7 @@ function render() {
 
 async function load() {
   try {
-    const r = await fetch('/api/status');
+    const r = await guardedFetch('/api/status');
     const d = await r.json();
     lastData = d;
     const s = d.settings;
@@ -2437,8 +2443,26 @@ async function load() {
   } catch (e) {}
 }
 
+function getToken(){ try { return localStorage.getItem('dw_token') || ''; } catch(e) { return ''; } }
+function setToken(t){ try { localStorage.setItem('dw_token', t || ''); } catch(e) {} }
+async function guardedFetch(url, opts){
+  opts = opts || {};
+  const mk = () => {
+    const o = Object.assign({}, opts);
+    o.headers = Object.assign({}, opts.headers || {});
+    const t = getToken();
+    if (t) o.headers['X-Auth-Token'] = t;
+    return o;
+  };
+  let r = await fetch(url, mk());
+  if (r.status === 401) {
+    const t = window.prompt('Panel access token (printed by install.sh, stored as AUTH_TOKEN):');
+    if (t && t.trim()) { setToken(t.trim()); r = await fetch(url, mk()); }
+  }
+  return r;
+}
 async function postJson(url, body={}) {
-  const r = await fetch(url, {method:'POST', body:JSON.stringify(body)});
+  const r = await guardedFetch(url, {method:'POST', body:JSON.stringify(body), headers:{'Content-Type':'application/json'}});
   return await r.json();
 }
 async function triggerRun() { await postJson('/api/run'); load(); }
@@ -2519,7 +2543,7 @@ async function resetStats() {
   document.getElementById('sMsg').textContent = 'Счётчики обнулены';
   load();
 }
-function exportBackup() { window.location = '/api/export'; }
+function exportBackup() { window.location = '/api/export' + (getToken() ? '?token=' + encodeURIComponent(getToken()) : ''); }
 async function importBackup(inp) {
   const f = inp.files && inp.files[0]; if (!f) return;
   const msg = document.getElementById('sMsg');
@@ -2571,6 +2595,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception:
             return None
 
+    def _check_sec(self):
+        """Host/Origin guard + token auth for /api/*. True = allowed."""
+        host_hdr = (self.headers.get("Host") or "").strip().lower()
+        if host_hdr.startswith("["):
+            h = host_hdr.split("]")[0].strip("[]")
+        else:
+            h = host_hdr.rsplit(":", 1)[0] if host_hdr.count(":") == 1 else host_hdr
+        allowed_hosts = {"localhost", "127.0.0.1", "::1", str(LISTEN_HOST).strip().lower()}
+        if h and h not in allowed_hosts:
+            log_event("WARN", "api", f"Reject Host={host_hdr} from {self.client_address[0]}")
+            self._send(403, '{"ok":false,"error":"bad host"}')
+            return False
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if origin:
+            oh = (urlparse(origin).hostname or "").strip("[]")
+            if oh and oh not in allowed_hosts:
+                log_event("WARN", "api", f"Reject Origin={origin} from {self.client_address[0]}")
+                self._send(403, '{"ok":false,"error":"bad origin"}')
+                return False
+        if AUTH_TOKEN:
+            provided = (self.headers.get("X-Auth-Token") or "").strip()
+            if not provided:
+                provided = (parse_qs(urlparse(self.path).query).get("token", [""])[0] or "").strip()
+            if not hmac.compare_digest(provided, AUTH_TOKEN):
+                log_event("WARN", "api", f"401 {self.path} from {self.client_address[0]} (bad or missing token)")
+                self._send(401, '{"ok":false,"error":"unauthorized"}')
+                return False
+        return True
+
     def do_GET(self):
         parsed = urlparse(self.path)
         path = parsed.path
@@ -2580,6 +2633,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif path == "/favicon.ico":
                 self.send_response(204)
                 self.end_headers()
+            elif path == "/api/auth/status":
+                self._send(200, json.dumps({"required": bool(AUTH_TOKEN)}))
+            elif path.startswith("/api/") and not self._check_sec():
+                pass
             elif path == "/api/status":
                 with lock:
                     payload = build_status_locked(compact=False)
@@ -2684,6 +2741,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         global dirty, settings, current_log_level
         path = urlparse(self.path).path
         try:
+            if path.startswith("/api/") and not self._check_sec():
+                return
             data = self._read_json(max_bytes=(1048576 if path == "/api/import" else 65536))
             if not isinstance(data, dict):
                 log_event("WARN", "api", f"Отклонён POST {path}: некорректный JSON или превышен размер")
@@ -2953,6 +3012,8 @@ if __name__ == "__main__":
         "sys",
         f"Старт DNS Warmup VPS v2 (http://{LISTEN_HOST}:{LISTEN_PORT}, лог: {LOG_FILE}, уровень: {current_log_level}, база: {len(db)}, карантин: {len(quarantine)})",
     )
+    if not AUTH_TOKEN:
+        log_event("WARN", "sys", "AUTH_TOKEN is empty: panel API is open to any host that can reach the port")
     read_new_querylog(blocking=True)
     threading.Thread(target=querylog_loop, daemon=True).start()
     threading.Thread(target=scheduler_loop, daemon=True).start()
