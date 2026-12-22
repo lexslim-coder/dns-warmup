@@ -1,10 +1,109 @@
 # DNS Warmup for AdGuard Home (VPS)
 
-Установка / обновление:
-`curl -fsSL https://raw.githubusercontent.com/lexslim-coder/dns-warmup/main/install.sh | sudo bash`
+Демон «прогрева» DNS-кэша для AdGuard Home. Читает querylog AdGuard Home, сам находит домены, к которым клиенты обращаются чаще всего, и периодически резолвит их через кэш AdGuard — так ответы на реальные запросы идут быстрее. Ведёт аналитику: процент попаданий в кэш (hit/miss), задержки по апстримам, медленные домены, почасовые графики, статистику по клиентам. Управление — через простой веб-интерфейс на порту 8088.
 
-`curl -fsSL https://raw.githubusercontent.com/lexslim-coder/dns-warmup/main/install.sh | sudo bash -s -- --host <IP_СЕРВЕРА> --port 8088`
+Никаких внешних зависимостей, кроме стандартной библиотеки Python 3.
 
+## Как это работает
 
-Удаление:
-`curl -fsSL https://raw.githubusercontent.com/lexslim-coder/dns-warmup/main/install.sh | sudo bash -s -- --uninstall`
+1. Демон читает `querylog.json` AdGuard Home в реальном времени (хвост файла, отслеживание inode при ротации).
+2. Новый домен попадает в **карантин**. Если он набирает заданное число попаданий (`min_hits`, по умолчанию 3), автоматически добавляется в базу прогрева (лимит `max_domains`, по умолчанию 300, вытеснение по LRU/давности).
+3. Фоновый планировщик каждые 5 секунд собирает домены, у которых подошло время `next_run`, и резолвит их тремя параллельными воркерами через DNS-сервер AdGuard Home (`127.0.0.1:53`).
+4. Интервал повторного запроса подстраивается под TTL: сразу после ответа — через `ttl + 2` секунды (с ограничением `min_refresh`…`max_refresh`), после сбоя — через `FAIL_RETRY` (180 с).
+5. Поддерживаются записи A, HTTPS и AAAA (HTTPS — для ECH/одомашненных кэшей), обработка EDNS0 OPT, усечённых ответов (повтор по TCP), NXDOMAIN с SOA-минимумом.
+6. **Эко-режим**: домены, к которым давно не было реальных обращений, пропускаются — не греть кэш, который всё равно никто не спросит.
+7. Аналитика кэша берётся из querylog: попадание (Cached), промах (Upstream), фильтрованные запросы не учитываются. Можно ограничить учёт только выбранными клиентами (`allowed_cids`).
+
+## Установка / обновление
+
+Требуется: Linux с systemd, Python 3, curl. Админ-скрипт ожидает путь `--querylog` к querylog AdGuard Home.
+
+```bash
+# установка с автоопределением хоста по интерфейсу awg0 (AmneziaWG/WireGuard)
+curl -fsSL https://raw.githubusercontent.com/lexslim-coder/dns-warmup/main/install.sh | sudo bash
+
+# с явными параметрами
+curl -fsSL https://raw.githubusercontent.com/lexslim-coder/dns-warmup/main/install.sh | sudo bash \
+  -s -- --host <IP_СЕРВЕРА> --port 8088
+
+# с выбором пути к querylog и лимита доменов
+curl -fsSL https://raw.githubusercontent.com/lexslim-coder/dns-warmup/main/install.sh | sudo bash \
+  -s -- --host 10.8.0.1 --port 8088 --max-domains 500 --querylog /opt/AdGuardHome/data/querylog.json
+```
+
+Повторный запуск той же команды выполняет обновление: код перезаписывается, предыдущая версия сохраняется в `dns_warmup_vps.py.prev`, сервис перезапускается.
+
+### Параметры install.sh
+
+| Параметр | По умолчанию | Описание |
+|---|---|---|
+| `--host IP` | IP интерфейса `awg0`, иначе `127.0.0.1` | Адрес, на котором слушает веб-интерфейс и API |
+| `--port PORT` | `8088` | Порт веб-интерфейса |
+| `--max-domains N` | `300` | Начальный лимит базы доменов |
+| `--querylog PATH` | `/opt/AdGuardHome/data/querylog.json` | Путь к querylog AdGuard Home |
+| `--branch NAME` | `main` | Ветка репозитория |
+| `--uninstall` | — | Остановить, убрать сервис и `/opt/dns-warmup` |
+
+> Если `--host` не указан, а интерфейса `awg0` нет, интерфейс слушает только на `127.0.0.1`.
+
+## Удаление
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lexslim-coder/dns-warmup/main/install.sh | sudo bash -s -- --uninstall
+```
+
+## Безопасность
+
+- Веб-интерфейс и API **не имеют авторизации** — полный контроль (настройки, импорт, удаление доменов, журналы) есть у любого, кто дотянется до порта. Слушайте только `127.0.0.1` или адрес VPN-интерфейса и не открывайте порт наружу.
+- install.sh ставит systemd-сервис, который работает от root. При желании можно ограничить: `User=`, `ProtectSystem=strict`, `ReadWritePaths=/opt/dns-warmup`.
+- Команда `curl … | sudo bash` выполняет код из репозитория сразу с правами root — стандартная практика, но для продакшена безопаснее сначала скачать скрипт и посмотреть его.
+
+## Файлы и состояние
+
+| Путь | Назначение |
+|---|---|
+| `/opt/dns-warmup/dns_warmup_vps.py` | Код демона |
+| `/opt/dns-warmup/db.json` | База доменов прогрева |
+| `/opt/dns-warmup/state.json` | Настройки, счётчики, аналитика (клиенты, апстримы, почасовые данные) |
+| `/opt/dns-warmup/events.log` (+ `.1`, `.2`) | Журнал событий, ротация по 1 МиБ, 2 бэкапа |
+| `/etc/systemd/system/dns-warmup.service` | Сервис systemd |
+
+Карантин доменов хранится в памяти и не переживает перезапуск — это сделано намеренно: недобравшиеся до `min_hits` домены снова наберут попадания из лога.
+
+## Настройки (веб-интерфейс)
+
+| Параметр | Диапазон | По умолчанию | Описание |
+|---|---|---|---|
+| `max_domains` | 10–2000 | 300 | Лимит базы доменов (закреплённые не вытесняются) |
+| `min_hits` | 1–100 | 3 | Попаданий в карантин для автодобавления |
+| `min_refresh` | 10–600 | 30 | Минимальный интервал повторного прогрева, с |
+| `max_refresh` | ≥60 | 1800 | Максимальный интервал повторного прогрева, с |
+| `stale_days` | 0–365 | 14 | Удалять домены, к которым не обращались N дней (0 — не удалять) |
+| `quarantine_max` | 50–5000 | 600 | Лимит карантина |
+| `eco_mode` / `eco_hours` | 1–720 | выкл / 12 ч | Пропускать домены без обращений дольше N часов |
+| `capture_enabled` | — | вкл | Автозахват новых доменов из querylog |
+| `enabled_types` | A / HTTPS / AAAA | A+HTTPS | Какие типы записей прогревать |
+| `allowed_cids` | список через запятую | пусто | Учитывать в аналитике только этих клиентов (пусто — всех) |
+| `log_level` | DEBUG/INFO/WARN/ERROR | INFO | Уровень журнала |
+
+Кроме настроек: ручной прогрев кнопкой, глобальная пауза, закрепление/пауза/скрытие доменов, игнор-лист, перенос домена из карантина, импорт/экспорт конфигурации JSON, скачивание журнала.
+
+## API (все запросы — локальные, JSON)
+
+**GET:** `/api/status`, `/api/summary`, `/api/logs`, `/api/logs/download`, `/api/export`
+
+**POST:** `/api/run`, `/api/pause`, `/api/capture/toggle`, `/api/eco/toggle`, `/api/types/toggle`, `/api/settings`, `/api/logs/level`, `/api/logs/clear`, `/api/domains/{add,hide_top,pause,pin,del,ignore}`, `/api/ignore/{add,del}`, `/api/quarantine/promote`, `/api/maintenance/{reread_log,reset_stats}`, `/api/import`
+
+## Встроенные исключения
+
+Из прогрева вырезаются: обратные зоны, `.local`/`.lan`/`.home.arpa`, служебные домены проверки подключения Windows, аналитика и реклама (Google, DoubleClick, Яндекс-метрики и т. п.), CDN-хосты видео (googlevideo, userapi, okcdn и подобные) — их прогрев бессмысленно дробит кэш и раздувает базу.
+
+## Отладка
+
+```bash
+systemctl status dns-warmup
+journalctl -u dns-warmup -f
+tail -f /opt/dns-warmup/events.log
+```
+
+Если аналитика пустая — проверьте путь `--querylog` и нажмите «Перечитать лог» в интерфейсе.
